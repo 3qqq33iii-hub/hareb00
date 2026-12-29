@@ -1,0 +1,1166 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Hareb 3D Shopping Gallery</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: #143631;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans Arabic", sans-serif;
+      touch-action: none;
+      user-select: none;
+    }
+    #sceneCanvas, #fallbackCanvas {
+      position: fixed; inset: 0; width: 100%; height: 100%; display: block;
+    }
+    #fallbackCanvas { z-index: 1; }
+    #sceneCanvas { z-index: 2; opacity: 0; transition: opacity 0.45s ease; pointer-events: none; }
+    #sceneCanvas.active { opacity: 1; pointer-events: auto; }
+    #fallbackCanvas.hidden { opacity: 0; pointer-events: none; }
+  </style>
+</head>
+<body>
+  <canvas id="fallbackCanvas"></canvas>
+  <canvas id="sceneCanvas"></canvas>
+
+  <script>
+  (function () {
+    "use strict";
+
+    // ---------------- Bridge Helpers ----------------
+    function notifyAndroid(method, arg1, arg2) {
+      try {
+        if (window.AndroidBridge && typeof window.AndroidBridge[method] === "function") {
+          if (arg2 !== undefined) window.AndroidBridge[method](arg1, arg2);
+          else if (arg1 !== undefined) window.AndroidBridge[method](arg1);
+          else window.AndroidBridge[method]();
+        }
+      } catch (_) {}
+    }
+
+    function safeImageUrl(url) {
+      if (!url || typeof url !== "string") return "";
+      const clean = url.trim();
+      if (clean.startsWith("https://") || clean.startsWith("http://")) return clean;
+      return "";
+    }
+
+    function clamp(v, mn, mx) { return Math.max(mn, Math.min(mx, v)); }
+
+    const PAVILION_PALETTES = [
+      { accent: "#1B4D46", gold: "#D4AF37", wall: "#F4EDE0" },
+      { accent: "#215A41", gold: "#E0B44A", wall: "#F5F2EA" },
+      { accent: "#24434A", gold: "#C89B3C", wall: "#ECEAE3" },
+      { accent: "#1D525F", gold: "#E0B956", wall: "#F5F1EB" },
+      { accent: "#163F3A", gold: "#D4AF37", wall: "#EFE8D8" }
+    ];
+
+    // ---------------- Shared State ----------------
+    let PAVILIONS = [];
+    let products = [];
+    let favorites = {};
+    let activeCategoryKey = "ALL";
+    let activePavilionId = null;
+    let selectedProductId = null;
+    let isPaused = false;
+    let mode = "2.5d"; // "webgl" or "2.5d"
+    let threeReady = false;
+    let pedestalSpinOffset = 0;
+    let galleryBounds = { minX: -24, maxX: 24, minZ: -16, maxZ: 24 };
+
+    function formatAdCountLabel(count) {
+      if (count === 1) return "إعلان واحد";
+      if (count === 2) return "إعلانان";
+      if (count >= 3 && count <= 10) return count + " إعلانات";
+      return count + " إعلاناً";
+    }
+
+    // Build gallery pavilions dynamically ONLY from categories present in real ad cards.
+    function rebuildDynamicPavilions() {
+      const groupsMap = {};
+      const orderedKeys = [];
+
+      products.forEach(p => {
+        const cleanCategory = (p.category || "").trim();
+        const key = ((p.categoryKey || cleanCategory || "OTHER") + "").trim().toUpperCase();
+        const title = cleanCategory || "أخرى";
+        if (!groupsMap[key]) {
+          groupsMap[key] = { key, title, items: [] };
+          orderedKeys.push(key);
+        }
+        groupsMap[key].items.push(p);
+      });
+
+      const count = orderedKeys.length;
+      if (count === 0) {
+        PAVILIONS = [];
+        galleryBounds = { minX: -24, maxX: 24, minZ: -16, maxZ: 24 };
+        return;
+      }
+
+      const maxPerRow = count <= 3 ? count : Math.min(4, Math.ceil(count / 2));
+      const pavSpacingX = 13.5;
+      const rows = [];
+      for (let i = 0; i < count; i += maxPerRow) {
+        rows.push(orderedKeys.slice(i, i + maxPerRow));
+      }
+
+      const built = [];
+      let currentZ = -14;
+      let minX = 0, maxX = 0, minZ = currentZ, maxZ = currentZ;
+
+      rows.forEach((rowKeys, rowIdx) => {
+        let maxProdRows = 1;
+        rowKeys.forEach((key, colIdx) => {
+          const grp = groupsMap[key];
+          const cols = Math.min(4, Math.max(2, grp.items.length));
+          const prodRows = Math.max(1, Math.ceil(grp.items.length / cols));
+          if (prodRows > maxProdRows) maxProdRows = prodRows;
+
+          const x = (colIdx - (rowKeys.length - 1) / 2) * pavSpacingX;
+          const z = currentZ;
+          const pal = PAVILION_PALETTES[(rowIdx * maxPerRow + colIdx) % PAVILION_PALETTES.length];
+          const pav = {
+            id: "cat_" + key,
+            categoryKey: key,
+            name: grp.title,
+            subtitle: formatAdCountLabel(grp.items.length),
+            accent: pal.accent,
+            gold: pal.gold,
+            wall: pal.wall,
+            x,
+            z,
+            items: grp.items
+          };
+          built.push(pav);
+
+          minX = Math.min(minX, x - 6);
+          maxX = Math.max(maxX, x + 6);
+          minZ = Math.min(minZ, z - 4);
+          maxZ = Math.max(maxZ, z + 2.2 + prodRows * 2.15 + 3);
+        });
+
+        currentZ += 5.5 + maxProdRows * 2.15 + 3.5;
+      });
+
+      PAVILIONS = built;
+      galleryBounds = {
+        minX: Math.min(-24, minX - 4),
+        maxX: Math.max(24, maxX + 4),
+        minZ: Math.min(-16, minZ - 4),
+        maxZ: Math.max(24, maxZ + 8)
+      };
+    }
+
+    // Image cache for Canvas 2.5D (progressive loading capped)
+    const imgCache = {};
+    const imgQueue = [];
+    let imgInFlight = 0;
+    const MAX_IMG_CONCURRENT = 4;
+
+    function getProductImage(url, onLoad) {
+      const clean = safeImageUrl(url);
+      if (!clean) return null;
+      const entry = imgCache[clean];
+      if (entry) {
+        if (entry.loaded) return entry.img;
+        return null;
+      }
+      imgCache[clean] = { img: null, loaded: false, failed: false, queued: true };
+      imgQueue.push({ url: clean, onLoad });
+      pumpImageQueue();
+      return null;
+    }
+
+    function pumpImageQueue() {
+      while (imgInFlight < MAX_IMG_CONCURRENT && imgQueue.length > 0) {
+        const job = imgQueue.shift();
+        const entry = imgCache[job.url];
+        if (!entry || entry.loaded || entry.failed) continue;
+        imgInFlight++;
+        const img = new Image();
+        img.crossOrigin = "anonymous";
+        img.decoding = "async";
+        img.onload = function () {
+          imgInFlight--;
+          entry.img = img;
+          entry.loaded = true;
+          if (job.onLoad) job.onLoad(img);
+          pumpImageQueue();
+        };
+        img.onerror = function () {
+          imgInFlight--;
+          entry.failed = true;
+          pumpImageQueue();
+        };
+        img.src = job.url;
+      }
+    }
+
+    function getPavilionById(id) {
+      return PAVILIONS.find(p => p.id === id) || null;
+    }
+
+    function makeSignTexture(title, subtitle, bg, gold, w, h) {
+      const c = document.createElement("canvas");
+      c.width = w || 512;
+      c.height = h || 128;
+      const ctx = c.getContext("2d");
+      const grad = ctx.createLinearGradient(0, 0, c.width, c.height);
+      grad.addColorStop(0, bg);
+      grad.addColorStop(1, "#0E2925");
+      ctx.fillStyle = grad;
+      roundRect(ctx, 4, 4, c.width - 8, c.height - 8, 18);
+      ctx.fill();
+      ctx.lineWidth = 6;
+      ctx.strokeStyle = gold;
+      ctx.stroke();
+
+      ctx.fillStyle = gold;
+      ctx.font = "bold 36px 'Noto Sans Arabic', 'Segoe UI', sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.direction = "rtl";
+      ctx.fillText(title, c.width / 2, subtitle ? c.height * 0.42 : c.height / 2, c.width - 42);
+
+      if (subtitle) {
+        ctx.fillStyle = "#F7F1E3";
+        ctx.font = "600 22px 'Noto Sans Arabic', 'Segoe UI', sans-serif";
+        ctx.fillText(subtitle, c.width / 2, c.height * 0.74, c.width - 48);
+      }
+      return c;
+    }
+
+    function makeProductCardCanvas(p, isFav, imgObj) {
+      const c = document.createElement("canvas");
+      c.width = 360; c.height = 460;
+      const ctx = c.getContext("2d");
+
+      const bg = ctx.createLinearGradient(0, 0, 0, c.height);
+      bg.addColorStop(0, "#FAF6EE");
+      bg.addColorStop(1, "#EAE0CC");
+      ctx.fillStyle = bg;
+      roundRect(ctx, 6, 6, c.width - 12, c.height - 12, 22);
+      ctx.fill();
+      ctx.lineWidth = isFav ? 8 : 5;
+      ctx.strokeStyle = isFav ? "#E53935" : "#D4AF37";
+      ctx.stroke();
+
+      const px = 22, py = 22, pw = c.width - 44, ph = 290;
+      ctx.save();
+      roundRect(ctx, px, py, pw, ph, 14);
+      ctx.clip();
+      ctx.fillStyle = "#1B4D46";
+      ctx.fillRect(px, py, pw, ph);
+      if (imgObj && imgObj.width > 0) {
+        const s = Math.max(pw / imgObj.width, ph / imgObj.height);
+        const dw = imgObj.width * s, dh = imgObj.height * s;
+        ctx.drawImage(imgObj, px + (pw - dw) / 2, py + (ph - dh) / 2, dw, dh);
+      } else {
+        const g = ctx.createLinearGradient(px, py, px + pw, py + ph);
+        g.addColorStop(0, "#1B4D46");
+        g.addColorStop(1, "#0E2D28");
+        ctx.fillStyle = g;
+        ctx.fillRect(px, py, pw, ph);
+        ctx.strokeStyle = "rgba(212,175,55,0.45)";
+        ctx.lineWidth = 3;
+        roundRect(ctx, px + 24, py + 24, pw - 48, ph - 48, 12);
+        ctx.stroke();
+        ctx.fillStyle = "#D4AF37";
+        ctx.font = "bold 24px 'Noto Sans Arabic', sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.direction = "rtl";
+        ctx.fillText(p.category || "", c.width / 2, py + ph * 0.45, pw - 60);
+        ctx.fillStyle = "rgba(247,241,227,0.8)";
+        ctx.font = "500 18px 'Noto Sans Arabic', sans-serif";
+        ctx.fillText("بدون صورة", c.width / 2, py + ph * 0.60, pw - 60);
+      }
+      ctx.restore();
+
+      if (isFav) {
+        ctx.fillStyle = "#E53935";
+        ctx.beginPath();
+        ctx.arc(px + pw - 22, py + 24, 18, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#FFFFFF";
+        ctx.font = "bold 22px sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("♥", px + pw - 22, py + 25);
+      }
+
+      ctx.fillStyle = "#163A35";
+      ctx.font = "bold 24px 'Noto Sans Arabic', 'Segoe UI', sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.direction = "rtl";
+      const title = (p.title || "").slice(0, 26);
+      ctx.fillText(title, c.width / 2, 344, c.width - 42);
+
+      ctx.fillStyle = "#1B4D46";
+      roundRect(ctx, 48, 372, c.width - 96, 46, 23);
+      ctx.fill();
+      ctx.strokeStyle = "#D4AF37";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.fillStyle = "#FFFFFF";
+      ctx.font = "bold 22px 'Noto Sans Arabic', sans-serif";
+      ctx.fillText(p.priceText || "", c.width / 2, 396, c.width - 116);
+
+      ctx.fillStyle = "#5A5344";
+      ctx.font = "600 17px 'Noto Sans Arabic', sans-serif";
+      ctx.fillText(p.category || "", c.width / 2, 436, c.width - 52);
+
+      return c;
+    }
+
+    function roundRect(ctx, x, y, w, h, r) {
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.lineTo(x + w - r, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+      ctx.lineTo(x + w, y + h - r);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+      ctx.lineTo(x + r, y + h);
+      ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+      ctx.lineTo(x, y + r);
+      ctx.quadraticCurveTo(x, y, x + r, y);
+      ctx.closePath();
+    }
+
+    // =========================================================================
+    // ENGINE 1: Canvas 2.5D Luxury Indoor Shopping Gallery (Instant + Fallback)
+    // =========================================================================
+    const fbCanvas = document.getElementById("fallbackCanvas");
+    const fbCtx = fbCanvas.getContext("2d");
+    const fbState = {
+      camX: 0, camZ: 22, camY: 7.2, zoom: 1.0,
+      targetX: 0, targetZ: 22, targetY: 7.2, targetZoom: 1.0,
+      hitBoxes: [],
+      dragging: false, lastX: 0, lastY: 0, pinchDist: 0, moved: false
+    };
+
+    function resizeFallback() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      fbCanvas.width = Math.floor(window.innerWidth * dpr);
+      fbCanvas.height = Math.floor(window.innerHeight * dpr);
+      fbCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    function project25D(wx, wy, wz, w, h) {
+      const rx = wx - fbState.camX;
+      const ry = wy - fbState.camY;
+      const rz = (fbState.camZ - wz);
+      if (rz <= 1.2) return null;
+      const f = Math.min(w, h) * 0.92 * fbState.zoom;
+      const sx = w * 0.5 + (rx * f) / rz;
+      const sy = h * 0.56 - (ry * f) / rz;
+      return { x: sx, y: sy, s: f / rz, rz };
+    }
+
+    function renderFallback() {
+      const w = window.innerWidth, h = window.innerHeight;
+      fbCtx.clearRect(0, 0, w, h);
+
+      const skyGrad = fbCtx.createLinearGradient(0, 0, 0, h * 0.56);
+      skyGrad.addColorStop(0, "#0F2F2A");
+      skyGrad.addColorStop(0.55, "#1B4D46");
+      skyGrad.addColorStop(1, "#3A5B53");
+      fbCtx.fillStyle = skyGrad;
+      fbCtx.fillRect(0, 0, w, h * 0.58);
+
+      for (let i = -3; i <= 3; i++) {
+        const a = project25D(i * 8.5, 11.5, -24, w, h);
+        const b = project25D(i * 8.5, 11.5, Math.max(18, galleryBounds.maxZ), w, h);
+        if (a && b) {
+          fbCtx.strokeStyle = "rgba(255,232,175,0.42)";
+          fbCtx.lineWidth = Math.max(1.5, a.s * 0.08);
+          fbCtx.beginPath();
+          fbCtx.moveTo(a.x, a.y);
+          fbCtx.lineTo(b.x, b.y);
+          fbCtx.stroke();
+        }
+      }
+
+      const floorGrad = fbCtx.createLinearGradient(0, h * 0.45, 0, h);
+      floorGrad.addColorStop(0, "#CFC6B5");
+      floorGrad.addColorStop(0.4, "#EDE6D8");
+      floorGrad.addColorStop(1, "#D8CEBC");
+      fbCtx.fillStyle = floorGrad;
+      fbCtx.fillRect(0, h * 0.50, w, h * 0.52);
+
+      const floorMinX = Math.floor(galleryBounds.minX / 4) * 4;
+      const floorMaxX = Math.ceil(galleryBounds.maxX / 4) * 4;
+      const floorMinZ = -24;
+      const floorMaxZ = Math.ceil(galleryBounds.maxZ / 4) * 4;
+
+      fbCtx.strokeStyle = "rgba(180,148,70,0.28)";
+      fbCtx.lineWidth = 1;
+      for (let gx = floorMinX; gx <= floorMaxX; gx += 4) {
+        const p1 = project25D(gx, 0, floorMinZ, w, h);
+        const p2 = project25D(gx, 0, floorMaxZ, w, h);
+        if (p1 && p2) {
+          fbCtx.beginPath(); fbCtx.moveTo(p1.x, p1.y); fbCtx.lineTo(p2.x, p2.y); fbCtx.stroke();
+        }
+      }
+      for (let gz = floorMinZ; gz <= floorMaxZ; gz += 4) {
+        const p1 = project25D(floorMinX, 0, gz, w, h);
+        const p2 = project25D(floorMaxX, 0, gz, w, h);
+        if (p1 && p2) {
+          fbCtx.beginPath(); fbCtx.moveTo(p1.x, p1.y); fbCtx.lineTo(p2.x, p2.y); fbCtx.stroke();
+        }
+      }
+
+      const cr1 = project25D(-2.6, 0.02, floorMinZ + 4, w, h);
+      const cr2 = project25D(2.6, 0.02, floorMinZ + 4, w, h);
+      const cr3 = project25D(2.6, 0.02, floorMaxZ - 2, w, h);
+      const cr4 = project25D(-2.6, 0.02, floorMaxZ - 2, w, h);
+      if (cr1 && cr2 && cr3 && cr4) {
+        fbCtx.fillStyle = "rgba(27,77,70,0.20)";
+        fbCtx.beginPath();
+        fbCtx.moveTo(cr1.x, cr1.y); fbCtx.lineTo(cr2.x, cr2.y);
+        fbCtx.lineTo(cr3.x, cr3.y); fbCtx.lineTo(cr4.x, cr4.y);
+        fbCtx.closePath(); fbCtx.fill();
+        fbCtx.strokeStyle = "rgba(212,175,55,0.55)";
+        fbCtx.lineWidth = 2;
+        fbCtx.stroke();
+      }
+
+      const bwL = project25D(floorMinX, 0, -23, w, h), bwR = project25D(floorMaxX, 0, -23, w, h);
+      const bwTL = project25D(floorMinX, 12, -23, w, h), bwTR = project25D(floorMaxX, 12, -23, w, h);
+      if (bwL && bwR && bwTL && bwTR) {
+        const wg = fbCtx.createLinearGradient(0, bwTL.y, 0, bwL.y);
+        wg.addColorStop(0, "#12342F");
+        wg.addColorStop(1, "#ECE4D4");
+        fbCtx.fillStyle = wg;
+        fbCtx.beginPath();
+        fbCtx.moveTo(bwTL.x, bwTL.y); fbCtx.lineTo(bwTR.x, bwTR.y);
+        fbCtx.lineTo(bwR.x, bwR.y); fbCtx.lineTo(bwL.x, bwL.y);
+        fbCtx.closePath(); fbCtx.fill();
+      }
+
+      const drawables = [];
+      PAVILIONS.forEach(pav => {
+        const center = project25D(pav.x, 3.6, pav.z, w, h);
+        if (center) drawables.push({ kind: "pavilion", pav, rz: center.rz });
+
+        const list = pav.items || [];
+        list.forEach((p, idx) => {
+          const cols = Math.min(4, Math.max(2, list.length));
+          const col = idx % cols;
+          const row = Math.floor(idx / cols);
+          const wx = pav.x + (col - (cols - 1) / 2) * 2.45;
+          const wz = pav.z + 2.2 + row * 2.1;
+          const wy = 2.0 + (row % 2) * 0.45;
+          const proj = project25D(wx, wy, wz, w, h);
+          if (proj) drawables.push({ kind: "product", p, pav, wx, wy, wz, proj, rz: proj.rz });
+        });
+      });
+
+      drawables.sort((a, b) => b.rz - a.rz);
+      fbState.hitBoxes = [];
+
+      drawables.forEach(item => {
+        if (item.kind === "pavilion") {
+          const pav = item.pav;
+          const base = project25D(pav.x, 0, pav.z, w, h);
+          const top = project25D(pav.x, 7.6, pav.z, w, h);
+          const left = project25D(pav.x - 4.8, 0, pav.z, w, h);
+          const right = project25D(pav.x + 4.8, 0, pav.z, w, h);
+          if (!base || !top || !left || !right) return;
+          const pw = right.x - left.x;
+          const ph = base.y - top.y;
+          const x = left.x, y = top.y;
+
+          fbCtx.fillStyle = pav.wall;
+          roundRect(fbCtx, x, y, pw, ph, Math.max(6, pw * 0.04));
+          fbCtx.fill();
+          fbCtx.lineWidth = activePavilionId === pav.id ? 3.5 : 2;
+          fbCtx.strokeStyle = activePavilionId === pav.id ? "#FFD966" : pav.gold;
+          fbCtx.stroke();
+
+          const headerH = ph * 0.24;
+          const hg = fbCtx.createLinearGradient(x, y, x + pw, y + headerH);
+          hg.addColorStop(0, pav.accent);
+          hg.addColorStop(1, "#0E2824");
+          fbCtx.fillStyle = hg;
+          roundRect(fbCtx, x - pw * 0.03, y - headerH * 0.12, pw * 1.06, headerH, 8);
+          fbCtx.fill();
+          fbCtx.strokeStyle = pav.gold;
+          fbCtx.lineWidth = 2;
+          fbCtx.stroke();
+
+          fbCtx.fillStyle = pav.gold;
+          fbCtx.font = `bold ${clamp(pw * 0.092, 9, 22)}px 'Noto Sans Arabic', sans-serif`;
+          fbCtx.textAlign = "center";
+          fbCtx.textBaseline = "middle";
+          fbCtx.direction = "rtl";
+          fbCtx.fillText(pav.name, base.x, y + headerH * 0.38, pw * 0.96);
+
+          fbCtx.fillStyle = "#F7F1E3";
+          fbCtx.font = `600 ${clamp(pw * 0.056, 7, 13)}px 'Noto Sans Arabic', sans-serif`;
+          fbCtx.fillText(pav.subtitle, base.x, y + headerH * 0.72, pw * 0.9);
+
+          const interiorTop = y + headerH + ph * 0.05;
+          const interiorH = ph - headerH - ph * 0.10;
+          fbCtx.fillStyle = "rgba(27,77,70,0.07)";
+          fbCtx.fillRect(x + pw * 0.06, interiorTop, pw * 0.88, interiorH);
+
+          fbState.hitBoxes.push({
+            kind: "pavilion", id: pav.id,
+            x, y, w: pw, h: headerH + ph * 0.15
+          });
+        } else {
+          const { p, proj } = item;
+          const cw = clamp(proj.s * 1.9, 34, 170);
+          const ch = cw * 1.28;
+          const cx = proj.x - cw / 2;
+          const cy = proj.y - ch / 2;
+          const isSel = selectedProductId === p.id;
+          const isFav = !!favorites[p.id];
+
+          fbCtx.fillStyle = "rgba(27,77,70,0.22)";
+          fbCtx.beginPath();
+          fbCtx.ellipse(proj.x, cy + ch + cw * 0.08, cw * 0.44, cw * 0.12, 0, 0, Math.PI * 2);
+          fbCtx.fill();
+
+          fbCtx.fillStyle = "#FAF5EA";
+          roundRect(fbCtx, cx, cy, cw, ch, Math.max(5, cw * 0.08));
+          fbCtx.fill();
+          fbCtx.lineWidth = isSel ? 3.5 : isFav ? 2.5 : 1.5;
+          fbCtx.strokeStyle = isSel ? "#00E5FF" : isFav ? "#E53935" : "#D4AF37";
+          fbCtx.stroke();
+
+          const pad = cw * 0.07;
+          const iw = cw - pad * 2, ih = ch * 0.64;
+          const loaded = getProductImage(p.imageUrl);
+          fbCtx.save();
+          roundRect(fbCtx, cx + pad, cy + pad, iw, ih, Math.max(3, cw * 0.05));
+          fbCtx.clip();
+          if (loaded) {
+            const sc = Math.max(iw / loaded.width, ih / loaded.height);
+            const dw = loaded.width * sc, dh = loaded.height * sc;
+            fbCtx.drawImage(loaded, cx + pad + (iw - dw) / 2, cy + pad + (ih - dh) / 2, dw, dh);
+          } else {
+            fbCtx.fillStyle = "#1B4D46";
+            fbCtx.fillRect(cx + pad, cy + pad, iw, ih);
+            fbCtx.fillStyle = "#D4AF37";
+            fbCtx.font = `bold ${clamp(cw * 0.11, 7, 13)}px 'Noto Sans Arabic', sans-serif`;
+            fbCtx.textAlign = "center";
+            fbCtx.textBaseline = "middle";
+            fbCtx.direction = "rtl";
+            fbCtx.fillText(p.category || "", proj.x, cy + pad + ih * 0.5, iw - 6);
+          }
+          fbCtx.restore();
+
+          fbCtx.fillStyle = "#163A35";
+          fbCtx.font = `bold ${clamp(cw * 0.105, 7, 14)}px 'Noto Sans Arabic', sans-serif`;
+          fbCtx.textAlign = "center";
+          fbCtx.textBaseline = "middle";
+          fbCtx.direction = "rtl";
+          fbCtx.fillText((p.title || "").slice(0, 18), proj.x, cy + ch * 0.79, cw - 8);
+
+          fbCtx.fillStyle = "#1B4D46";
+          fbCtx.font = `bold ${clamp(cw * 0.095, 7, 13)}px 'Noto Sans Arabic', sans-serif`;
+          fbCtx.fillText(p.priceText || "", proj.x, cy + ch * 0.91, cw - 8);
+
+          if (isFav) {
+            fbCtx.fillStyle = "#E53935";
+            fbCtx.beginPath();
+            fbCtx.arc(cx + cw - cw * 0.12, cy + cw * 0.12, Math.max(5, cw * 0.08), 0, Math.PI * 2);
+            fbCtx.fill();
+          }
+
+          fbState.hitBoxes.push({ kind: "product", id: p.id, x: cx, y: cy, w: cw, h: ch });
+        }
+      });
+    }
+
+    function fbAnimate() {
+      if (isPaused || threeReady) return;
+      fbState.camX += (fbState.targetX - fbState.camX) * 0.12;
+      fbState.camZ += (fbState.targetZ - fbState.camZ) * 0.12;
+      fbState.camY += (fbState.targetY - fbState.camY) * 0.12;
+      fbState.zoom += (fbState.targetZoom - fbState.zoom) * 0.12;
+      renderFallback();
+      requestAnimationFrame(fbAnimate);
+    }
+
+    fbCanvas.addEventListener("pointerdown", e => {
+      if (threeReady) return;
+      fbState.dragging = true;
+      fbState.moved = false;
+      fbState.lastX = e.clientX;
+      fbState.lastY = e.clientY;
+    });
+    fbCanvas.addEventListener("pointermove", e => {
+      if (threeReady || !fbState.dragging) return;
+      const dx = e.clientX - fbState.lastX;
+      const dy = e.clientY - fbState.lastY;
+      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) fbState.moved = true;
+      fbState.lastX = e.clientX;
+      fbState.lastY = e.clientY;
+      fbState.targetX = clamp(fbState.targetX - dx * 0.045, galleryBounds.minX, galleryBounds.maxX);
+      fbState.targetZ = clamp(fbState.targetZ + dy * 0.055, galleryBounds.minZ + 6, galleryBounds.maxZ + 26);
+    });
+    fbCanvas.addEventListener("pointerup", e => {
+      if (threeReady) return;
+      fbState.dragging = false;
+      if (!fbState.moved) {
+        const rect = fbCanvas.getBoundingClientRect();
+        const x = e.clientX - rect.left;
+        const y = e.clientY - rect.top;
+        for (let i = fbState.hitBoxes.length - 1; i >= 0; i--) {
+          const hb = fbState.hitBoxes[i];
+          if (x >= hb.x && x <= hb.x + hb.w && y >= hb.y && y <= hb.y + hb.h) {
+            if (hb.kind === "product") {
+              window.focusProduct(hb.id);
+              notifyAndroid("onProductSelected", hb.id);
+            } else if (hb.kind === "pavilion") {
+              focusPavilion(hb.id);
+            }
+            return;
+          }
+        }
+      }
+    });
+    fbCanvas.addEventListener("wheel", e => {
+      if (threeReady) return;
+      fbState.targetZoom = clamp(fbState.targetZoom - e.deltaY * 0.001, 0.72, 2.2);
+    }, { passive: true });
+
+    resizeFallback();
+    requestAnimationFrame(fbAnimate);
+
+    // =========================================================================
+    // ENGINE 2: True Three.js WebGL Luxury Indoor 3D Shopping Gallery
+    // =========================================================================
+    let scene, camera, renderer, raycaster, pointerVec;
+    let productMeshes = [];
+    let pavilionGroups = {};
+    let tCam = {
+      x: 0, y: 7.4, z: 24,
+      lookX: 0, lookY: 2.6, lookZ: -8,
+      yaw: 0, pitch: -0.14, dist: 30,
+      targetYaw: 0, targetPitch: -0.14, targetDist: 30,
+      targetLookX: 0, targetLookY: 2.6, targetLookZ: -6
+    };
+    let glDragging = false, glMoved = false, glLastX = 0, glLastY = 0;
+
+    function checkWebGL() {
+      try {
+        const c = document.createElement("canvas");
+        return !!(window.WebGLRenderingContext && (c.getContext("webgl2") || c.getContext("webgl")));
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function disposeGroupResources(rootObj) {
+      if (!rootObj) return;
+      rootObj.traverse(obj => {
+        if (obj.geometry && typeof obj.geometry.dispose === "function") {
+          obj.geometry.dispose();
+        }
+        if (obj.material) {
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          mats.forEach(mat => {
+            if (mat.map && typeof mat.map.dispose === "function") mat.map.dispose();
+            if (typeof mat.dispose === "function") mat.dispose();
+          });
+        }
+      });
+    }
+
+    function initThree() {
+      if (!window.THREE || !checkWebGL()) return;
+      try {
+        const canvas = document.getElementById("sceneCanvas");
+        renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 1.08;
+
+        canvas.addEventListener("webglcontextlost", e => {
+          e.preventDefault();
+          threeReady = false;
+          mode = "2.5d";
+          canvas.classList.remove("active");
+          fbCanvas.classList.remove("hidden");
+          notifyAndroid("onEngineReady", "2.5d");
+          requestAnimationFrame(fbAnimate);
+        });
+
+        scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x163A35);
+        scene.fog = new THREE.Fog(0x163A35, 48, 120);
+
+        camera = new THREE.PerspectiveCamera(52, window.innerWidth / window.innerHeight, 0.2, 180);
+        raycaster = new THREE.Raycaster();
+        pointerVec = new THREE.Vector2();
+
+        const hemi = new THREE.HemisphereLight(0xFFF6E3, 0x1B4D46, 0.92);
+        scene.add(hemi);
+        const keyLight = new THREE.DirectionalLight(0xFFF0CE, 0.88);
+        keyLight.position.set(12, 20, 18);
+        scene.add(keyLight);
+        const rimLight = new THREE.DirectionalLight(0xB8F0E5, 0.38);
+        rimLight.position.set(-16, 14, -12);
+        scene.add(rimLight);
+
+        buildIndoorMallArchitecture();
+        buildPavilions3D();
+        rebuildProducts3D();
+
+        bindThreeControls(canvas);
+
+        threeReady = true;
+        mode = "webgl";
+        canvas.classList.add("active");
+        fbCanvas.classList.add("hidden");
+        notifyAndroid("onEngineReady", "webgl");
+        animateThree();
+      } catch (_) {
+        threeReady = false;
+        mode = "2.5d";
+        notifyAndroid("onEngineReady", "2.5d");
+      }
+    }
+
+    function buildIndoorMallArchitecture() {
+      const tileC = document.createElement("canvas");
+      tileC.width = 512; tileC.height = 512;
+      const tctx = tileC.getContext("2d");
+      tctx.fillStyle = "#EAE2D3";
+      tctx.fillRect(0, 0, 512, 512);
+      tctx.strokeStyle = "rgba(212,175,55,0.40)";
+      tctx.lineWidth = 4;
+      for (let i = 0; i <= 512; i += 128) {
+        tctx.beginPath(); tctx.moveTo(i, 0); tctx.lineTo(i, 512); tctx.stroke();
+        tctx.beginPath(); tctx.moveTo(0, i); tctx.lineTo(512, i); tctx.stroke();
+      }
+      tctx.fillStyle = "rgba(255,255,255,0.18)";
+      tctx.fillRect(10, 10, 108, 108);
+      tctx.fillRect(266, 266, 108, 108);
+      const tileTex = new THREE.CanvasTexture(tileC);
+      tileTex.wrapS = tileTex.wrapT = THREE.RepeatWrapping;
+      tileTex.repeat.set(14, 14);
+
+      const floor = new THREE.Mesh(
+        new THREE.PlaneGeometry(110, 110),
+        new THREE.MeshStandardMaterial({ map: tileTex, roughness: 0.22, metalness: 0.12 })
+      );
+      floor.rotation.x = -Math.PI / 2;
+      floor.position.set(0, 0, 12);
+      scene.add(floor);
+
+      const runner = new THREE.Mesh(
+        new THREE.PlaneGeometry(5.6, 94),
+        new THREE.MeshStandardMaterial({ color: 0x1B4D46, roughness: 0.65, metalness: 0.08 })
+      );
+      runner.rotation.x = -Math.PI / 2;
+      runner.position.set(0, 0.02, 12);
+      scene.add(runner);
+      const runnerTrimGeo = new THREE.PlaneGeometry(0.18, 94);
+      const goldMat = new THREE.MeshStandardMaterial({ color: 0xD4AF37, metalness: 0.72, roughness: 0.25 });
+      [-2.85, 2.85].forEach(tx => {
+        const trim = new THREE.Mesh(runnerTrimGeo, goldMat);
+        trim.rotation.x = -Math.PI / 2;
+        trim.position.set(tx, 0.028, 12);
+        scene.add(trim);
+      });
+
+      const wallMat = new THREE.MeshStandardMaterial({ color: 0xF3ECDE, roughness: 0.75 });
+      const backWall = new THREE.Mesh(new THREE.BoxGeometry(110, 14, 0.8), wallMat);
+      backWall.position.set(0, 7, -36);
+      scene.add(backWall);
+
+      const sideWallGeo = new THREE.BoxGeometry(0.8, 14, 110);
+      const leftWall = new THREE.Mesh(sideWallGeo, wallMat);
+      leftWall.position.set(-54, 7, 12);
+      scene.add(leftWall);
+      const rightWall = new THREE.Mesh(sideWallGeo, wallMat);
+      rightWall.position.set(54, 7, 12);
+      scene.add(rightWall);
+
+      const ceiling = new THREE.Mesh(
+        new THREE.PlaneGeometry(110, 110),
+        new THREE.MeshStandardMaterial({ color: 0x163A35, roughness: 0.9 })
+      );
+      ceiling.rotation.x = Math.PI / 2;
+      ceiling.position.set(0, 13.8, 12);
+      scene.add(ceiling);
+
+      const lightStripMat = new THREE.MeshBasicMaterial({ color: 0xFFF2CC });
+      [-27, -13.5, 0, 13.5, 27].forEach(lx => {
+        const strip = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.12, 86), lightStripMat);
+        strip.position.set(lx, 13.5, 10);
+        scene.add(strip);
+      });
+
+      const colMat = new THREE.MeshStandardMaterial({ color: 0x1B4D46, roughness: 0.35, metalness: 0.2 });
+      const colPositions = [[-44, -22], [44, -22], [-44, 8], [44, 8], [-44, 38], [44, 38]];
+      colPositions.forEach(([cx, cz]) => {
+        const col = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.62, 13.8, 16), colMat);
+        col.position.set(cx, 6.9, cz);
+        scene.add(col);
+        const ring = new THREE.Mesh(new THREE.CylinderGeometry(0.66, 0.66, 0.28, 16), goldMat);
+        ring.position.set(cx, 0.2, cz);
+        scene.add(ring);
+        const topRing = new THREE.Mesh(new THREE.CylinderGeometry(0.68, 0.64, 0.32, 16), goldMat);
+        topRing.position.set(cx, 13.2, cz);
+        scene.add(topRing);
+      });
+    }
+
+    function buildPavilions3D() {
+      if (!scene) return;
+      Object.values(pavilionGroups).forEach(grp => {
+        scene.remove(grp);
+        disposeGroupResources(grp);
+      });
+      pavilionGroups = {};
+
+      const goldMat = new THREE.MeshStandardMaterial({ color: 0xD4AF37, metalness: 0.72, roughness: 0.25 });
+      const glassMat = new THREE.MeshStandardMaterial({ color: 0xCFECE7, transparent: true, opacity: 0.24, roughness: 0.12 });
+
+      PAVILIONS.forEach(pav => {
+        const g = new THREE.Group();
+        g.position.set(pav.x, 0, pav.z);
+
+        const list = pav.items || [];
+        const cols = Math.min(4, Math.max(2, list.length));
+        const prodRows = Math.max(1, Math.ceil(list.length / cols));
+        const plinthDepth = 4.4 + prodRows * 2.15;
+
+        const plinth = new THREE.Mesh(
+          new THREE.BoxGeometry(10.6, 0.24, plinthDepth),
+          new THREE.MeshStandardMaterial({ color: 0xE7DECC, roughness: 0.32 })
+        );
+        plinth.position.set(0, 0.12, plinthDepth * 0.5 - 2.3);
+        g.add(plinth);
+
+        const accentMat = new THREE.MeshStandardMaterial({ color: pav.accent, roughness: 0.45 });
+        const wall = new THREE.Mesh(
+          new THREE.BoxGeometry(10.4, 6.8, 0.45),
+          new THREE.MeshStandardMaterial({ color: pav.wall, roughness: 0.62 })
+        );
+        wall.position.set(0, 3.5, -2.2);
+        g.add(wall);
+
+        const canopy = new THREE.Mesh(new THREE.BoxGeometry(10.9, 1.35, 1.2), accentMat);
+        canopy.position.set(0, 6.95, -1.7);
+        g.add(canopy);
+        const canopyTrim = new THREE.Mesh(new THREE.BoxGeometry(11.0, 0.14, 1.28), goldMat);
+        canopyTrim.position.set(0, 6.26, -1.68);
+        g.add(canopyTrim);
+
+        const signCanvas = makeSignTexture(pav.name, pav.subtitle, pav.accent, pav.gold, 640, 140);
+        const signTex = new THREE.CanvasTexture(signCanvas);
+        const sign = new THREE.Mesh(
+          new THREE.PlaneGeometry(8.8, 1.85),
+          new THREE.MeshBasicMaterial({ map: signTex, transparent: true })
+        );
+        sign.position.set(0, 7.05, -1.02);
+        sign.userData = { pavilionId: pav.id };
+        g.add(sign);
+
+        const sideGlassL = new THREE.Mesh(new THREE.BoxGeometry(0.12, 5.4, 3.2), glassMat);
+        sideGlassL.position.set(-5.1, 2.9, -0.5);
+        g.add(sideGlassL);
+        const sideGlassR = new THREE.Mesh(new THREE.BoxGeometry(0.12, 5.4, 3.2), glassMat);
+        sideGlassR.position.set(5.1, 2.9, -0.5);
+        g.add(sideGlassR);
+
+        pavilionGroups[pav.id] = g;
+        scene.add(g);
+      });
+    }
+
+    function rebuildProducts3D() {
+      if (!scene) return;
+      productMeshes.forEach(pm => {
+        scene.remove(pm.group);
+        disposeGroupResources(pm.group);
+      });
+      productMeshes = [];
+
+      const pedMat = new THREE.MeshStandardMaterial({ color: 0x1B4D46, roughness: 0.3, metalness: 0.25 });
+      const goldMat = new THREE.MeshStandardMaterial({ color: 0xD4AF37, metalness: 0.72, roughness: 0.25 });
+
+      PAVILIONS.forEach(pav => {
+        const list = pav.items || [];
+        list.forEach((p, idx) => {
+          const cols = Math.min(4, Math.max(2, list.length));
+          const col = idx % cols;
+          const row = Math.floor(idx / cols);
+          const wx = pav.x + (col - (cols - 1) / 2) * 2.5;
+          const wz = pav.z + 1.85 + row * 2.1;
+
+          const group = new THREE.Group();
+          group.position.set(wx, 0.24, wz);
+
+          const base = new THREE.Mesh(new THREE.CylinderGeometry(0.68, 0.78, 0.78, 24), pedMat);
+          base.position.y = 0.39;
+          group.add(base);
+          const rim = new THREE.Mesh(new THREE.CylinderGeometry(0.72, 0.72, 0.08, 24), goldMat);
+          rim.position.y = 0.8;
+          group.add(rim);
+
+          const initCanvas = makeProductCardCanvas(p, !!favorites[p.id], null);
+          const cardTex = new THREE.CanvasTexture(initCanvas);
+          cardTex.colorSpace = THREE.SRGBColorSpace;
+          const cardMat = new THREE.MeshBasicMaterial({ map: cardTex, side: THREE.DoubleSide });
+          const card = new THREE.Mesh(new THREE.PlaneGeometry(1.75, 2.24), cardMat);
+          card.position.y = 2.05;
+          card.userData = { productId: p.id, pavilionId: pav.id };
+          group.add(card);
+
+          const frame = new THREE.Mesh(new THREE.BoxGeometry(1.84, 2.34, 0.06), goldMat);
+          frame.position.set(0, 2.05, -0.04);
+          group.add(frame);
+
+          scene.add(group);
+          const entry = { product: p, group, card, cardMat, basePos: { x: wx, y: 2.05, z: wz }, imgObj: null };
+          productMeshes.push(entry);
+
+          if (safeImageUrl(p.imageUrl)) {
+            getProductImage(p.imageUrl, function (loadedImg) {
+              entry.imgObj = loadedImg;
+              const updated = makeProductCardCanvas(p, !!favorites[p.id], loadedImg);
+              const newTex = new THREE.CanvasTexture(updated);
+              newTex.colorSpace = THREE.SRGBColorSpace;
+              if (entry.cardMat.map) entry.cardMat.map.dispose();
+              entry.cardMat.map = newTex;
+              entry.cardMat.needsUpdate = true;
+            });
+          }
+        });
+      });
+    }
+
+    function updateProductFavorite3D(productId, isFav) {
+      const entry = productMeshes.find(m => m.product.id === productId);
+      if (!entry) return;
+      const updated = makeProductCardCanvas(entry.product, isFav, entry.imgObj);
+      const newTex = new THREE.CanvasTexture(updated);
+      newTex.colorSpace = THREE.SRGBColorSpace;
+      if (entry.cardMat.map) entry.cardMat.map.dispose();
+      entry.cardMat.map = newTex;
+      entry.cardMat.needsUpdate = true;
+    }
+
+    function bindThreeControls(canvas) {
+      canvas.addEventListener("pointerdown", e => {
+        glDragging = true; glMoved = false; glLastX = e.clientX; glLastY = e.clientY;
+      });
+      canvas.addEventListener("pointermove", e => {
+        if (!glDragging) return;
+        const dx = e.clientX - glLastX;
+        const dy = e.clientY - glLastY;
+        if (Math.abs(dx) > 4 || Math.abs(dy) > 4) glMoved = true;
+        glLastX = e.clientX; glLastY = e.clientY;
+        tCam.targetYaw = clamp(tCam.targetYaw - dx * 0.0055, -1.25, 1.25);
+        tCam.targetPitch = clamp(tCam.targetPitch + dy * 0.0038, -0.45, 0.20);
+      });
+      canvas.addEventListener("pointerup", e => {
+        glDragging = false;
+        if (glMoved) return;
+        const rect = canvas.getBoundingClientRect();
+        pointerVec.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+        pointerVec.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+        raycaster.setFromCamera(pointerVec, camera);
+        const targets = productMeshes.map(m => m.card);
+        const hits = raycaster.intersectObjects(targets, false);
+        if (hits.length > 0 && hits[0].object.userData.productId) {
+          const pid = hits[0].object.userData.productId;
+          window.focusProduct(pid);
+          notifyAndroid("onProductSelected", pid);
+        }
+      });
+      canvas.addEventListener("wheel", e => {
+        tCam.targetDist = clamp(tCam.targetDist + e.deltaY * 0.015, 5.5, 58);
+      }, { passive: true });
+    }
+
+    function animateThree() {
+      if (isPaused || !threeReady) return;
+      requestAnimationFrame(animateThree);
+      tCam.yaw += (tCam.targetYaw - tCam.yaw) * 0.09;
+      tCam.pitch += (tCam.targetPitch - tCam.pitch) * 0.09;
+      tCam.dist += (tCam.targetDist - tCam.dist) * 0.09;
+      tCam.lookX += (tCam.targetLookX - tCam.lookX) * 0.09;
+      tCam.lookY += (tCam.targetLookY - tCam.lookY) * 0.09;
+      tCam.lookZ += (tCam.targetLookZ - tCam.lookZ) * 0.09;
+
+      const cx = tCam.lookX + Math.sin(tCam.yaw) * Math.cos(tCam.pitch) * tCam.dist;
+      const cy = Math.max(1.8, tCam.lookY - Math.sin(tCam.pitch) * tCam.dist);
+      const cz = tCam.lookZ + Math.cos(tCam.yaw) * Math.cos(tCam.pitch) * tCam.dist;
+      camera.position.set(cx, cy, cz);
+      camera.lookAt(tCam.lookX, tCam.lookY, tCam.lookZ);
+
+      productMeshes.forEach(pm => {
+        if (pm.product.id === selectedProductId) {
+          pm.group.rotation.y += ((pedestalSpinOffset * Math.PI / 180) - pm.group.rotation.y) * 0.12;
+        } else {
+          pm.group.rotation.y += (0 - pm.group.rotation.y) * 0.12;
+        }
+      });
+
+      renderer.render(scene, camera);
+    }
+
+    function focusPavilion(pavId) {
+      const pav = getPavilionById(pavId);
+      if (!pav) return;
+      activePavilionId = pav.id;
+      notifyAndroid("onActivePavilionChanged", pav.id, pav.name);
+      fbState.targetX = pav.x;
+      fbState.targetZ = pav.z + 18;
+      fbState.targetY = 5.4;
+      fbState.targetZoom = 1.25;
+      tCam.targetLookX = pav.x;
+      tCam.targetLookY = 2.6;
+      tCam.targetLookZ = pav.z + 2;
+      tCam.targetDist = 15.5;
+      tCam.targetYaw = 0;
+      tCam.targetPitch = -0.14;
+    }
+
+    // ---------------- Global Bridge API ----------------
+    window.setProductsData = function (jsonString) {
+      try {
+        const parsed = typeof jsonString === "string" ? JSON.parse(jsonString) : jsonString;
+        products = Array.isArray(parsed) ? parsed : [];
+        favorites = {};
+        products.forEach(p => {
+          if (p.isFavorite) favorites[p.id] = true;
+        });
+        rebuildDynamicPavilions();
+        if (threeReady) {
+          buildPavilions3D();
+          rebuildProducts3D();
+        } else {
+          renderFallback();
+        }
+        if (activeCategoryKey !== "ALL") {
+          const activePav = PAVILIONS.find(p => p.categoryKey === activeCategoryKey);
+          if (activePav) focusPavilion(activePav.id);
+        }
+      } catch (_) {}
+    };
+
+    window.jumpToCategory = function (categoryId) {
+      const key = (categoryId || "ALL").toUpperCase();
+      activeCategoryKey = key;
+      selectedProductId = null;
+      if (key === "ALL") {
+        window.resetCameraToGallery();
+        return;
+      }
+      const pav = PAVILIONS.find(p => p.categoryKey === key);
+      if (pav) focusPavilion(pav.id);
+      else window.resetCameraToGallery();
+    };
+
+    window.focusProduct = function (productId) {
+      selectedProductId = productId;
+      pedestalSpinOffset = 0;
+      const pav = PAVILIONS.find(pv => (pv.items || []).some(item => item.id === productId));
+      if (pav) {
+        activePavilionId = pav.id;
+        notifyAndroid("onActivePavilionChanged", pav.id, pav.name);
+      }
+
+      const entry = productMeshes.find(m => m.product.id === productId);
+      if (entry && threeReady) {
+        tCam.targetLookX = entry.basePos.x;
+        tCam.targetLookY = 2.05;
+        tCam.targetLookZ = entry.basePos.z;
+        tCam.targetDist = 6.2;
+        tCam.targetYaw = 0;
+        tCam.targetPitch = -0.05;
+      } else if (pav) {
+        fbState.targetX = pav.x;
+        fbState.targetZ = pav.z + 12.5;
+        fbState.targetY = 3.2;
+        fbState.targetZoom = 1.55;
+      }
+    };
+
+    window.resetCameraToGallery = function () {
+      selectedProductId = null;
+      activePavilionId = null;
+      pedestalSpinOffset = 0;
+      notifyAndroid("onActivePavilionChanged", "all", "معرض حريب ثلاثي الأبعاد");
+
+      const centerZ = (galleryBounds.minZ + galleryBounds.maxZ) * 0.5;
+      const spanZ = Math.max(24, galleryBounds.maxZ - galleryBounds.minZ);
+      fbState.targetX = 0;
+      fbState.targetZ = Math.max(20, galleryBounds.maxZ + 6);
+      fbState.targetY = 7.2;
+      fbState.targetZoom = 1.0;
+
+      tCam.targetLookX = 0;
+      tCam.targetLookY = 2.6;
+      tCam.targetLookZ = PAVILIONS.length > 0 ? centerZ - 2 : -6;
+      tCam.targetDist = PAVILIONS.length > 0 ? clamp(spanZ * 0.9, 24, 50) : 30;
+      tCam.targetYaw = 0;
+      tCam.targetPitch = -0.14;
+    };
+
+    window.updateFavoriteVisual = function (productId, isFavorite) {
+      if (isFavorite) favorites[productId] = true;
+      else delete favorites[productId];
+      if (threeReady) updateProductFavorite3D(productId, !!isFavorite);
+      else renderFallback();
+    };
+
+    window.rotateFocusedProduct = function (deltaDeg) {
+      pedestalSpinOffset = (pedestalSpinOffset + (Number(deltaDeg) || 45)) % 360;
+    };
+
+    window.setPaused = function (paused) {
+      isPaused = !!paused;
+      if (!isPaused) {
+        if (threeReady) animateThree();
+        else requestAnimationFrame(fbAnimate);
+      }
+    };
+
+    window.addEventListener("resize", function () {
+      resizeFallback();
+      if (renderer && camera) {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+      }
+    });
+
+    notifyAndroid("onEngineReady", "2.5d");
+    if (checkWebGL()) {
+      const s = document.createElement("script");
+      s.src = "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js";
+      s.async = true;
+      const timeout = setTimeout(function () {
+        if (!threeReady) notifyAndroid("onEngineReady", "2.5d");
+      }, 3200);
+      s.onload = function () {
+        clearTimeout(timeout);
+        initThree();
+      };
+      s.onerror = function () {
+        clearTimeout(timeout);
+        notifyAndroid("onEngineReady", "2.5d");
+      };
+      document.head.appendChild(s);
+    }
+  })();
+  </script>
+</body>
+</html>

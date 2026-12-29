@@ -1,0 +1,6 @@
+{
+  "name": "متجر حريب",
+  "description": "تطبيق متجر حريب للإعلانات المبوبة والأقسام والحالات والدعم الفني ولوحة التحكم.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

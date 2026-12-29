@@ -1,0 +1,446 @@
+ملف: HintSearchBar.kt
+المسار المقترح:
+app/src/main/java/com/example/ui/components/HintSearchBar.kt
+
+الغرض:
+مكوّن بحث مساعد يدعم تطبيع النص العربي، وترتيب أقرب النتائج، وإظهار اقتراحات قابلة للاختيار.
+
+ملاحظات التوافق:
+- يحافظ على أسماء الدوال والأنواع وواجهة الاستدعاء الموجودة في الكود الأصلي.
+- لا يغيّر قاعدة البيانات أو نماذج الإعلانات أو صلاحيات المستخدم.
+- لا يتطلب أي مكتبات إضافية؛ يعتمد على Jetpack Compose وKotlin Coroutines الموجودتين في المشروع.
+- لا يتطلب تغيير Gradle أو Manifest أو package أو applicationId أو namespace أو versionCode أو versionName أو إعدادات التوقيع.
+- يمكن استبدال الملف القديم بهذا الملف في المسار المقترح بعد التأكد من عدم وجود تعريف آخر للأسماء نفسها داخل المشروع.
+
+الكود الكامل:
+
+package com.example.ui.components
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.weight
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * نتيجة اقتراح البحث.
+ *
+ * item:
+ *   العنصر الأصلي الذي طابق البحث.
+ *
+ * score:
+ *   درجة التقارب؛ الرقم الأعلى يعني تطابقاً أقوى.
+ *
+ * matchedHint:
+ *   النص الذي تحقق منه أفضل تطابق.
+ */
+data class SearchSuggestion<T>(
+    val item: T,
+    val score: Int,
+    val matchedHint: String
+)
+
+/**
+ * توحيد صيغ الأحرف العربية قبل المقارنة.
+ *
+ * لا يتم تعديل النص الأصلي المعروض للمستخدم؛
+ * التطبيع مخصص للمقارنة والبحث فقط.
+ */
+object ArabicSearchNormalizer {
+
+    private val diacriticsRegex = Regex("[\\u064B-\\u065F\\u0670]")
+    private val whitespaceRegex = Regex("\\s+")
+
+    fun normalize(input: String): String {
+        return input
+            .lowercase()
+            .replace(diacriticsRegex, "")
+            .replace('أ', 'ا')
+            .replace('إ', 'ا')
+            .replace('آ', 'ا')
+            .replace('ى', 'ي')
+            .replace('ة', 'ه')
+            .replace('ؤ', 'و')
+            .replace('ئ', 'ي')
+            .replace(whitespaceRegex, " ")
+            .trim()
+    }
+}
+
+/**
+ * محرك ترتيب نتائج البحث.
+ *
+ * ترتيب الأولوية:
+ * 1. التطابق الكامل.
+ * 2. بداية النص.
+ * 3. بداية إحدى الكلمات.
+ * 4. وجود عبارة البحث داخل النص.
+ * 5. التشابه التقريبي باستخدام Levenshtein.
+ */
+object SearchHintEngine {
+
+    fun scoreQuery(
+        query: String,
+        candidates: List<String>
+    ): Pair<Int, String>? {
+        val normalizedQuery = ArabicSearchNormalizer.normalize(query)
+        if (normalizedQuery.isEmpty()) return null
+
+        var bestScore = 0
+        var bestCandidate = ""
+
+        for (rawCandidate in candidates) {
+            val candidate = ArabicSearchNormalizer.normalize(rawCandidate)
+            if (candidate.isEmpty()) continue
+
+            val score = when {
+                candidate == normalizedQuery -> 1000
+
+                candidate.startsWith(normalizedQuery) ->
+                    850 - min(candidate.length - normalizedQuery.length, 100)
+
+                candidate.split(' ').any { it.startsWith(normalizedQuery) } ->
+                    750
+
+                candidate.contains(normalizedQuery) ->
+                    600 - min(candidate.indexOf(normalizedQuery), 100)
+
+                else -> {
+                    val distance = levenshteinDistance(
+                        normalizedQuery,
+                        candidate
+                    )
+
+                    val maxLength = max(
+                        normalizedQuery.length,
+                        candidate.length
+                    ).coerceAtLeast(1)
+
+                    val similarity =
+                        1f - (distance.toFloat() / maxLength.toFloat())
+
+                    if (similarity >= 0.45f) {
+                        (similarity * 450).toInt()
+                    } else {
+                        0
+                    }
+                }
+            }
+
+            if (score > bestScore) {
+                bestScore = score
+                bestCandidate = rawCandidate
+            }
+        }
+
+        return if (bestScore > 0) {
+            bestScore to bestCandidate
+        } else {
+            null
+        }
+    }
+
+    fun <T> rankClosest(
+        query: String,
+        items: List<T>,
+        limit: Int = 8,
+        fieldsSelector: (T) -> List<String>
+    ): List<SearchSuggestion<T>> {
+        val trimmedQuery = query.trim()
+        if (trimmedQuery.isEmpty() || limit <= 0) {
+            return emptyList()
+        }
+
+        return items.mapNotNull { item ->
+            val result = scoreQuery(
+                query = trimmedQuery,
+                candidates = fieldsSelector(item)
+            ) ?: return@mapNotNull null
+
+            SearchSuggestion(
+                item = item,
+                score = result.first,
+                matchedHint = result.second
+            )
+        }
+            .sortedByDescending { it.score }
+            .take(limit)
+    }
+
+    /**
+     * حساب مسافة Levenshtein باستخدام صف واحد من الذاكرة.
+     * التعقيد الزمني O(n*m)، والذاكرة O(m).
+     */
+    private fun levenshteinDistance(
+        first: String,
+        second: String
+    ): Int {
+        if (first == second) return 0
+        if (first.isEmpty()) return second.length
+        if (second.isEmpty()) return first.length
+
+        val previousRow = IntArray(second.length + 1) { it }
+        val currentRow = IntArray(second.length + 1)
+
+        for (i in 1..first.length) {
+            currentRow[0] = i
+
+            for (j in 1..second.length) {
+                val substitutionCost =
+                    if (first[i - 1] == second[j - 1]) 0 else 1
+
+                currentRow[j] = min(
+                    min(
+                        currentRow[j - 1] + 1,
+                        previousRow[j] + 1
+                    ),
+                    previousRow[j - 1] + substitutionCost
+                )
+            }
+
+            for (j in previousRow.indices) {
+                previousRow[j] = currentRow[j]
+            }
+        }
+
+        return previousRow[second.length]
+    }
+}
+
+/**
+ * شريط البحث مع اقتراحات عربية.
+ *
+ * واجهة الدالة محافظة على معاملات الاستدعاء الأصلية
+ * لتقليل الحاجة إلى تعديل الشاشات التي تستخدم المكوّن.
+ */
+@Composable
+fun <T> HintSearchBar(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    allItems: List<T>,
+    itemTitle: (T) -> String,
+    itemSubtitle: (T) -> String = { "" },
+    fieldsSelector: (T) -> List<String>,
+    onResultClick: (T) -> Unit,
+    modifier: Modifier = Modifier,
+    placeholder: String = "ابحث بتلميح أو اسم المنتج..."
+) {
+    var suggestions by remember {
+        mutableStateOf<List<SearchSuggestion<T>>>(emptyList())
+    }
+
+    LaunchedEffect(query, allItems, fieldsSelector) {
+        if (query.isBlank()) {
+            suggestions = emptyList()
+            return@LaunchedEffect
+        }
+
+        // تأخير قصير لتقليل إعادة الحساب أثناء الكتابة المتتابعة.
+        delay(160)
+
+        // تنفيذ حساب التشابه خارج Main Thread حتى لا يثقل واجهة المستخدم.
+        val rankedResults = withContext(Dispatchers.Default) {
+            SearchHintEngine.rankClosest(
+                query = query,
+                items = allItems,
+                limit = 6,
+                fieldsSelector = fieldsSelector
+            )
+        }
+
+        suggestions = rankedResults
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth()
+    ) {
+        OutlinedTextField(
+            value = query,
+            onValueChange = onQueryChange,
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp),
+            placeholder = {
+                Text(
+                    text = placeholder,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Rounded.Search,
+                    contentDescription = "بحث"
+                )
+            },
+            trailingIcon = {
+                if (query.isNotEmpty()) {
+                    IconButton(
+                        onClick = {
+                            onQueryChange("")
+                            suggestions = emptyList()
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Clear,
+                            contentDescription = "مسح البحث"
+                        )
+                    }
+                }
+            }
+        )
+
+        if (suggestions.isNotEmpty()) {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+                shape = RoundedCornerShape(14.dp),
+                elevation = CardDefaults.cardElevation(
+                    defaultElevation = 4.dp
+                )
+            ) {
+                Column {
+                    suggestions.forEachIndexed { index, entry ->
+                        val title = itemTitle(entry.item)
+                        val subtitle = itemSubtitle(entry.item)
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onResultClick(entry.item)
+                                    suggestions = emptyList()
+                                }
+                                .padding(
+                                    horizontal = 14.dp,
+                                    vertical = 10.dp
+                                ),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    text = title,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+
+                                if (subtitle.isNotBlank()) {
+                                    Text(
+                                        text = subtitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+
+                            Text(
+                                text = "تلميح: ${entry.matchedHint}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(start = 8.dp)
+                            )
+                        }
+
+                        if (index < suggestions.lastIndex) {
+                            HorizontalDivider(thickness = 0.5.dp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/*
+مثال الاستدعاء داخل HomeScreen.kt:
+
+HintSearchBar(
+    query = searchQuery,
+    onQueryChange = { viewModel.onSearchQueryChange(it) },
+    allItems = adsList,
+    itemTitle = { ad -> ad.title },
+    itemSubtitle = { ad -> ad.category },
+    fieldsSelector = { ad ->
+        listOf(
+            ad.title,
+            ad.category,
+            ad.description
+        )
+    },
+    onResultClick = { selectedAd ->
+        // اربط هذا الجزء بآلية فتح تفاصيل الإعلان الموجودة فعلياً.
+        // لا تضع منطقاً جديداً للتنقل قبل مراجعة HomeScreen الحالي.
+    }
+)
+
+مهم:
+- لا تنسخ مثال الاستدعاء إذا كانت الشاشة الحالية تستخدم آلية بحث أو تنقل مختلفة.
+- اربط onQueryChange بآلية البحث الموجودة في ViewModel.
+- اربط onResultClick بآلية فتح تفاصيل الإعلان الموجودة في التطبيق.
+- لا تستبدل البحث الأصلي في التطبيق قبل التأكد من أن الشاشة الحالية تحتاج هذا المكوّن.
+*/
+
+تعليمات الدمج والاختبار إلى Google AI Studio:
+
+1. افحص المشروع الحالي أولاً وابحث عن مكوّنات البحث الموجودة، وعن كل موضع يستدعي HintSearchBar أو SearchHintEngine أو ArabicSearchNormalizer.
+2. إذا لم توجد أسماء متعارضة، أضف الملف في المسار المحدد أعلاه.
+3. إذا كان الملف أو المكوّن موجوداً بالفعل، ادمج التحسينات في الملف الحالي بدلاً من إنشاء تعريفات مكررة.
+4. لا تغيّر واجهة الدالة العامة أو أسماء معاملاتها؛ حافظ على توافق الاستدعاءات الحالية.
+5. افحص أنواع حقول الإعلان الفعلية قبل استخدام title/category/description. لا تفترض وجود حقل غير موجود.
+6. لا تغيّر HomeScreen أو ViewModel إلا إذا كان ذلك ضرورياً لربط المكوّن، وحافظ على طريقة البحث والتنقل الحالية.
+7. اختبر:
+   - التطابق العربي الكامل.
+   - تجاهل التشكيل.
+   - توحيد أ/إ/آ مع ا.
+   - توحيد ى مع ي، وة مع ه.
+   - البحث ببداية الكلمة وداخل النص.
+   - البحث التقريبي مع أخطاء إملائية بسيطة.
+   - اختفاء الاقتراحات عند مسح النص.
+   - اختيار اقتراح واحد وعدم تكرار إجراء النقر.
+   - عدم تجميد واجهة المستخدم أثناء البحث.
+   - عدم ظهور نتائج قديمة بعد تغيير عبارة البحث بسرعة.
+8. شغّل اختبارات Kotlin وبناء التطبيق بعد الدمج.
+9. لا تغيّر أي ملف إصدار أو توقيع أو هوية تطبيق أو إعداد Google Play.
+10. أبلغ عن أي فشل فعلي بدلاً من الادعاء بنجاح اختبار لم يتم تشغيله.
+
+هذا الملف يضيف مكوّن البحث فقط، ولا يغيّر قاعدة البيانات ولا ينفذ أي SQL.

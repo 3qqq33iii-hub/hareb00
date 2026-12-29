@@ -1,0 +1,70 @@
+الجزء الرابع — الحزمة الكاملة المجمعة
+=====================================
+
+يتضمن هذا الجزء التعريف والتنبيهات وملفي SQL كاملين.
+
+أولاً: README
+--------------
+حزمة ترحيلات متجر حريب — ملفات داخل المشروع
+
+المسار:
+supabase/migrations/
+
+المحتويات:
+1) 20261221155426_add_category_text_shadow.sql
+   يضمن وجود text_shadow_color و text_shadow_size في category_frame_settings.
+2) 20261221155621_grant_category_frame_shadow_read_columns.sql
+   يمنح قراءة حقول مظهر إطار القسم المطلوبة للتطبيق، ويمنع SELECT العام على updated_by_email.
+
+أساس إعداد الحزمة:
+- تمت مراجعة الأرشيف المرفق «الاختبارات-المغلقه ترتيب (1).zip».
+- لا يحتوي الأرشيف على مجلد supabase/migrations.
+- تمت مراجعة قاعدة Supabase الفعلية للمشروع niitdwgaeqnlgutnpxda.
+- سجل قاعدة البيانات يحتوي بالفعل على الإصدارين 20261221155426 و20261221155621،
+  كما أن عمودي ظل النص موجودان حالياً في category_frame_settings.
+- لذلك فالملفان هنا إعادة إنشاء محلية متوافقة مع الحالة المرصودة، وليسا دليلاً على
+  أن قاعدة الإنتاج تحتاج تطبيقهما مرة أخرى. لا تعِد تطبيق إصدار مسجل مسبقاً.
+
+تنبيه مهم:
+- هذه ليست سلسلة تأسيس كاملة لقاعدة البيانات؛ لا يحتوي الأرشيف المرفق على ملفات
+  الترحيل التاريخية اللازمة لإعادة إنشاء قاعدة فارغة.
+- لم يتم تعديل التطبيق أو إعدادات Gradle أو التوقيع أو package/applicationId
+  أو versionCode/versionName.
+- لم يتم تنفيذ أي SQL أو تغيير أي بيانات في قاعدة الإنتاج أثناء إنشاء هذه الحزمة.
+- قبل اعتماد أي ترحيل على قاعدة جديدة، يجب دمجه مع سلسلة migrations الأصلية
+  ومراجعة اختلافات النسخة المحلية عن سجل قاعدة البيانات.
+
+
+ثانياً: إضافة أعمدة ظل النص
+---------------------------
+المسار: supabase/migrations/20261221155426_add_category_text_shadow.sql
+
+-- Category frame text shadow settings.
+-- Reconstructed as an idempotent migration from the live schema.
+-- Safe for databases where these columns already exist.
+
+ALTER TABLE public.category_frame_settings
+  ADD COLUMN IF NOT EXISTS text_shadow_color text NOT NULL DEFAULT '#000000',
+  ADD COLUMN IF NOT EXISTS text_shadow_size double precision NOT NULL DEFAULT 4;
+
+COMMENT ON COLUMN public.category_frame_settings.text_shadow_color
+  IS 'Shadow color used for category frame labels.';
+COMMENT ON COLUMN public.category_frame_settings.text_shadow_size
+  IS 'Shadow radius/size used for category frame labels.';
+
+
+ثالثاً: صلاحيات قراءة إطار الفئات
+---------------------------------
+المسار: supabase/migrations/20261221155621_grant_category_frame_shadow_read_columns.sql
+
+-- Public read access for category frame shadow appearance fields only.
+-- The table already has a public SELECT RLS policy for visible category frames.
+-- Keep audit identity (updated_by_email) unavailable for public SELECT.
+
+GRANT SELECT (category_key, image_url, background_color, frame_width_dp,
+              frame_height_dp, text_color, text_size_sp,
+              text_shadow_color, text_shadow_size, updated_at)
+ON TABLE public.category_frame_settings TO anon, authenticated;
+
+REVOKE SELECT (updated_by_email)
+ON TABLE public.category_frame_settings FROM anon, authenticated;
